@@ -1,0 +1,31 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isOwner(userId) {
+      return request.auth != null && request.auth.uid == userId;
+    }
+
+    function isValidPdfUpload() {
+      return request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 15 * 1024 * 1024
+        && request.resource.contentType == 'application/pdf'
+        && request.resource.metadata != null
+        && request.resource.metadata.retentionConsent == 'true'
+        && request.resource.metadata.retentionDays == '4';
+    }
+
+    // Only authenticated owners may upload/read/delete their own PDFs (max 15 MB, PDF MIME only).
+    match /users/{userId}/pdfs/{fileName} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && fileName.matches('.*\\.pdf$') && isValidPdfUpload();
+      allow update: if false; // Immutable uploads; delete and re-upload instead.
+      allow delete: if isOwner(userId);
+    }
+
+    // Default deny everything else
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
