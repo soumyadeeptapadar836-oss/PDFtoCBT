@@ -1,0 +1,342 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: /users/{userId}
+// Document ID: Firebase Auth UID
+// Fields:
+//   - uid: string (required, immutable, == userId) - User ID matching auth UID
+//   - displayName: string (optional, <= 100 chars) - User display name
+//   - retentionConsent: bool (required) - User consent for 4-day auto-deletion
+//   - retentionConsentAt: timestamp (required, recent on create or change) - When consent was granted/updated
+//   - retentionDays: int (required, == 4) - Fixed retention window in days
+//   - updatedAt: timestamp (required, recent) - Last profile update time
+//
+// Collection: /users/{userId}/pdfSets/{setId}
+// Document ID: Auto-generated or client-generated set ID
+// Fields:
+//   - ownerId: string (required, immutable, == userId) - Owner Auth UID
+//   - fileName: string (required, 1..200 chars) - Uploaded PDF file name
+//   - fileSize: int (required, 1..15728640) - File size in bytes (max 15 MB)
+//   - sha256: string (required, 64 hex chars) - SHA-256 digest of the PDF
+//   - questionCount: int (required, 0..1000) - Extracted MCQ count
+//   - hasEmbeddedAnswers: bool (required) - Whether answers were embedded in the PDF
+//   - securityStatus: string (required, in ['clean', 'warning']) - PDF scan status
+//   - retentionConsent: bool (required, must be true on create) - Per-set 4-day retention consent
+//   - createdAt: timestamp (required, immutable, recent on create) - Creation timestamp
+//   - expiresAt: timestamp (required, > createdAt, <= createdAt + 4d + 5m, cannot extend on update) - Auto-deletion deadline
+//   - status: string (required, in ['ready', 'processing', 'expired', 'deleted']) - Processing lifecycle status
+//
+// Collection: /users/{userId}/pdfSets/{setId}/questions/{questionId}
+// Document ID: Auto-generated or client-generated question ID
+// Fields:
+//   - ownerId: string (required, immutable, == userId) - Owner Auth UID
+//   - text: string (required, 1..4000 chars) - Question stem text
+//   - options: list<string> (required, size 2..6, each 1..1000 chars) - Answer choices
+//   - correctIndex: int (required, >= -1 and < options.size()) - Correct option index (-1 if unknown)
+//   - answerSource: string (required, in ['pdf', 'gemini_search', 'unknown']) - Provenance of the answer
+//   - explanation: string (optional, <= 4000 chars) - Answer explanation
+//   - sourceUrl: string (optional, <= 1000 chars, http/https URL or empty) - Grounding source URL
+//   - expiresAt: timestamp (required, <= parent pdfSet.expiresAt on create, cannot extend on update) - Auto-deletion deadline
+//
+// Collection: /users/{userId}/examAttempts/{attemptId}
+// Document ID: Auto-generated or client-generated attempt ID
+// Fields:
+//   - ownerId: string (required, immutable, == userId) - Owner Auth UID
+//   - selectedSetIds: list<string> (required, size 1..10, each 1..128 chars) - IDs of pdfSets included in attempt
+//   - mode: string (required, in ['single', 'selected', 'all']) - Exam selection mode
+//   - shuffled: bool (required) - Whether question order was shuffled
+//   - feedbackMode: string (required, in ['instant', 'end']) - Feedback display mode
+//   - timeLimitSeconds: int (required, 0..14400) - Timer duration in seconds (max 4 hours)
+//   - score: int (required, >= 0) - Final calculated score
+//   - totalQuestions: int (required, 1..2000) - Total questions in attempt
+//   - correctCount: int (required, >= 0) - Number of correct answers
+//   - wrongCount: int (required, >= 0) - Number of wrong answers
+//   - unattemptedCount: int (required, >= 0) - Number of unattempted questions
+//   - createdAt: timestamp (required, immutable, recent on create) - Attempt creation timestamp
+//   - expiresAt: timestamp (required, > createdAt, <= createdAt + 4d + 5m, cannot extend on update) - Auto-deletion deadline
+//   Invariant: correctCount + wrongCount + unattemptedCount == totalQuestions
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the path scoped by userId
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Validate required fields exist on the resulting document
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate the resulting document contains only allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate immutable fields have not changed on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate optional string field (if present, must be string within [minLen, maxLen])
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) ||
+             (data[field] is string &&
+              data[field].size() >= minLen &&
+              data[field].size() <= maxLen);
+    }
+
+    // Validate optional URL field (if present, must be string <= maxLen and http/https or empty)
+    function isValidOptionalUrl(data, field, maxLen) {
+      return !(field in data) ||
+             (data[field] is string &&
+              data[field].size() <= maxLen &&
+              (data[field].size() == 0 ||
+               data[field].matches("^https://.*") ||
+               data[field].matches("^http://.*")));
+    }
+
+    // Validate a timestamp is recent (within the last 5 minutes and not in the future)
+    function isRecent(time) {
+      return time is timestamp &&
+             time > request.time - duration.value(5, 'm') &&
+             time <= request.time;
+    }
+
+    // Validate retention window: strictly after start and at most 4 days + 5 minutes grace
+    function isValidRetentionExpiry(start, expiresAt) {
+      return start is timestamp &&
+             expiresAt is timestamp &&
+             expiresAt > start &&
+             expiresAt <= start + duration.value(4, 'd') + duration.value(5, 'm');
+    }
+
+    // Validate a single option string in a question's options list
+    function isValidOptionItem(item) {
+      return item is string && item.size() >= 1 && item.size() <= 1000;
+    }
+
+    // Deep inspect options list (2..6 non-empty strings, each <= 1000 chars)
+    function isValidOptionsList(options) {
+      return options is list &&
+             options.size() >= 2 &&
+             options.size() <= 6 &&
+             isValidOptionItem(options[0]) &&
+             isValidOptionItem(options[1]) &&
+             (options.size() < 3 || isValidOptionItem(options[2])) &&
+             (options.size() < 4 || isValidOptionItem(options[3])) &&
+             (options.size() < 5 || isValidOptionItem(options[4])) &&
+             (options.size() < 6 || isValidOptionItem(options[5]));
+    }
+
+    // Validate a single pdfSet ID in selectedSetIds
+    function isValidSetId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128;
+    }
+
+    // Deep inspect selectedSetIds list (1..10 non-empty strings, each <= 128 chars)
+    function isValidSelectedSetIds(ids) {
+      return ids is list &&
+             ids.size() >= 1 &&
+             ids.size() <= 10 &&
+             isValidSetId(ids[0]) &&
+             (ids.size() < 2 || isValidSetId(ids[1])) &&
+             (ids.size() < 3 || isValidSetId(ids[2])) &&
+             (ids.size() < 4 || isValidSetId(ids[3])) &&
+             (ids.size() < 5 || isValidSetId(ids[4])) &&
+             (ids.size() < 6 || isValidSetId(ids[5])) &&
+             (ids.size() < 7 || isValidSetId(ids[6])) &&
+             (ids.size() < 8 || isValidSetId(ids[7])) &&
+             (ids.size() < 9 || isValidSetId(ids[8])) &&
+             (ids.size() < 10 || isValidSetId(ids[9]));
+    }
+
+    // Validate pdfSet lifecycle status transitions on update
+    function isValidPdfSetStatusTransition(prevStatus, nextStatus) {
+      return prevStatus == nextStatus ||
+             (prevStatus == 'processing' && nextStatus in ['ready', 'expired', 'deleted']) ||
+             (prevStatus == 'ready' && nextStatus in ['expired', 'deleted']) ||
+             (prevStatus == 'expired' && nextStatus == 'deleted');
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidUser(data, userId) {
+      return hasRequiredFields(['uid', 'retentionConsent', 'retentionConsentAt', 'retentionDays', 'updatedAt']) &&
+             hasOnlyAllowedFields(['uid', 'displayName', 'retentionConsent', 'retentionConsentAt', 'retentionDays', 'updatedAt']) &&
+             data.uid is string && data.uid == userId &&
+             isValidOptionalString(data, 'displayName', 0, 100) &&
+             data.retentionConsent is bool &&
+             data.retentionConsentAt is timestamp &&
+             data.retentionDays is int && data.retentionDays == 4 &&
+             isRecent(data.updatedAt);
+    }
+
+    function isValidPdfSet(data, userId) {
+      return hasRequiredFields([
+               'ownerId', 'fileName', 'fileSize', 'sha256', 'questionCount',
+               'hasEmbeddedAnswers', 'securityStatus', 'retentionConsent',
+               'createdAt', 'expiresAt', 'status'
+             ]) &&
+             hasOnlyAllowedFields([
+               'ownerId', 'fileName', 'fileSize', 'sha256', 'questionCount',
+               'hasEmbeddedAnswers', 'securityStatus', 'retentionConsent',
+               'createdAt', 'expiresAt', 'status'
+             ]) &&
+             data.ownerId is string && data.ownerId == userId &&
+             data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200 &&
+             data.fileSize is int && data.fileSize >= 1 && data.fileSize <= 15728640 &&
+             data.sha256 is string && data.sha256.size() == 64 && data.sha256.matches("^[0-9a-fA-F]{64}$") &&
+             data.questionCount is int && data.questionCount >= 0 && data.questionCount <= 1000 &&
+             data.hasEmbeddedAnswers is bool &&
+             data.securityStatus is string && data.securityStatus in ['clean', 'warning'] &&
+             data.retentionConsent is bool &&
+             isValidRetentionExpiry(data.createdAt, data.expiresAt) &&
+             data.status is string && data.status in ['ready', 'processing', 'expired', 'deleted'];
+    }
+
+    function isValidQuestion(data, userId) {
+      return hasRequiredFields(['ownerId', 'text', 'options', 'correctIndex', 'answerSource', 'expiresAt']) &&
+             hasOnlyAllowedFields(['ownerId', 'text', 'options', 'correctIndex', 'answerSource', 'explanation', 'sourceUrl', 'expiresAt']) &&
+             data.ownerId is string && data.ownerId == userId &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 4000 &&
+             isValidOptionsList(data.options) &&
+             data.correctIndex is int && data.correctIndex >= -1 && data.correctIndex < data.options.size() &&
+             data.answerSource is string && data.answerSource in ['pdf', 'gemini_search', 'unknown'] &&
+             isValidOptionalString(data, 'explanation', 0, 4000) &&
+             isValidOptionalUrl(data, 'sourceUrl', 1000) &&
+             data.expiresAt is timestamp;
+    }
+
+    function isValidExamAttempt(data, userId) {
+      return hasRequiredFields([
+               'ownerId', 'selectedSetIds', 'mode', 'shuffled', 'feedbackMode',
+               'timeLimitSeconds', 'score', 'totalQuestions', 'correctCount',
+               'wrongCount', 'unattemptedCount', 'createdAt', 'expiresAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'ownerId', 'selectedSetIds', 'mode', 'shuffled', 'feedbackMode',
+               'timeLimitSeconds', 'score', 'totalQuestions', 'correctCount',
+               'wrongCount', 'unattemptedCount', 'createdAt', 'expiresAt'
+             ]) &&
+             data.ownerId is string && data.ownerId == userId &&
+             isValidSelectedSetIds(data.selectedSetIds) &&
+             data.mode is string && data.mode in ['single', 'selected', 'all'] &&
+             data.shuffled is bool &&
+             data.feedbackMode is string && data.feedbackMode in ['instant', 'end'] &&
+             data.timeLimitSeconds is int && data.timeLimitSeconds >= 0 && data.timeLimitSeconds <= 14400 &&
+             data.score is int && data.score >= 0 &&
+             data.totalQuestions is int && data.totalQuestions >= 1 && data.totalQuestions <= 2000 &&
+             data.correctCount is int && data.correctCount >= 0 &&
+             data.wrongCount is int && data.wrongCount >= 0 &&
+             data.unattemptedCount is int && data.unattemptedCount >= 0 &&
+             (data.correctCount + data.wrongCount + data.unattemptedCount) == data.totalQuestions &&
+             isValidRetentionExpiry(data.createdAt, data.expiresAt);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // User profile & retention consent metadata
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidUser(request.resource.data, userId) &&
+                       isRecent(request.resource.data.retentionConsentAt);
+
+      allow update: if isOwner(userId) &&
+                       isValidUser(request.resource.data, userId) &&
+                       areImmutableFieldsUnchanged(['uid']) &&
+                       (request.resource.data.retentionConsentAt == resource.data.retentionConsentAt ||
+                        isRecent(request.resource.data.retentionConsentAt));
+
+      allow delete: if isOwner(userId);
+
+      // Uploaded PDF sets (auto-deleted after 4 days)
+      match /pdfSets/{setId} {
+        allow read: if isOwner(userId) &&
+                       resource.data.expiresAt > request.time;
+
+        allow create: if isOwner(userId) &&
+                         isValidPdfSet(request.resource.data, userId) &&
+                         request.resource.data.retentionConsent == true &&
+                         isRecent(request.resource.data.createdAt);
+
+        allow update: if isOwner(userId) &&
+                         isValidPdfSet(request.resource.data, userId) &&
+                         areImmutableFieldsUnchanged(['ownerId', 'createdAt']) &&
+                         request.resource.data.expiresAt <= resource.data.expiresAt &&
+                         isValidPdfSetStatusTransition(resource.data.status, request.resource.data.status);
+
+        // Owner can delete expired or active PDF sets immediately at any time
+        allow delete: if isOwner(userId);
+
+        // Extracted MCQ questions for a PDF set
+        match /questions/{questionId} {
+          allow read: if isOwner(userId) &&
+                         resource.data.expiresAt > request.time;
+
+          allow create: if isOwner(userId) &&
+                           isValidQuestion(request.resource.data, userId) &&
+                           isValidRetentionExpiry(request.time, request.resource.data.expiresAt) &&
+                           existsAfter(/databases/$(database)/documents/users/$(userId)/pdfSets/$(setId)) &&
+                           request.resource.data.expiresAt <= getAfter(/databases/$(database)/documents/users/$(userId)/pdfSets/$(setId)).data.expiresAt;
+
+          allow update: if isOwner(userId) &&
+                           isValidQuestion(request.resource.data, userId) &&
+                           areImmutableFieldsUnchanged(['ownerId']) &&
+                           request.resource.data.expiresAt <= resource.data.expiresAt;
+
+          // Owner can delete expired or active questions immediately at any time
+          allow delete: if isOwner(userId);
+        }
+      }
+
+      // CBT exam attempt summaries (auto-deleted after 4 days)
+      match /examAttempts/{attemptId} {
+        allow read: if isOwner(userId) &&
+                       resource.data.expiresAt > request.time;
+
+        allow create: if isOwner(userId) &&
+                         isValidExamAttempt(request.resource.data, userId) &&
+                         isRecent(request.resource.data.createdAt);
+
+        allow update: if isOwner(userId) &&
+                         isValidExamAttempt(request.resource.data, userId) &&
+                         areImmutableFieldsUnchanged(['ownerId', 'createdAt']) &&
+                         request.resource.data.expiresAt <= resource.data.expiresAt;
+
+        // Owner can delete expired or active exam attempts immediately at any time
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // ===============================================================
+    // Default Deny All Other Paths
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
