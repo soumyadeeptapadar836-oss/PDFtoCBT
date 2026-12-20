@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdnjs.cloudflare.com; worker-src 'self' blob: https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://generativelanguage.googleapis.com https://cdnjs.cloudflare.com; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self';">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <title>PDF2CBT — Secure PDF to MCQ Exam Studio</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Skip to main content</a>
+
+  <div id="crash-banner" class="alert-banner alert-danger hidden" role="alert">
+    <span id="crash-banner-text">An unexpected issue occurred. Your active session is safely backed up.</span>
+    <button type="button" id="dismiss-crash-btn" class="btn btn-sm btn-ghost">Dismiss</button>
+  </div>
+
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">CBT</div>
+        <div>
+          <h1 class="brand-title">PDF2CBT Studio</h1>
+          <p class="brand-subtitle">Secure PDF → MCQ Computer-Based Test</p>
+        </div>
+      </div>
+
+      <nav class="step-nav" aria-label="Workflow steps">
+        <button type="button" class="step-pill active" data-step="upload">1. Upload</button>
+        <button type="button" class="step-pill" data-step="config" disabled>2. Configure</button>
+        <button type="button" class="step-pill" data-step="exam" disabled>3. Exam</button>
+        <button type="button" class="step-pill" data-step="results" disabled>4. Results</button>
+      </nav>
+
+      <div class="header-actions">
+        <span id="retention-badge" class="status-chip chip-safe hidden" title="Data auto-deletion countdown">
+          Auto-delete: <strong id="retention-countdown">4d</strong>
+        </span>
+        <button type="button" id="security-info-btn" class="btn btn-sm btn-ghost" title="Security & 4-day data retention details">
+          Security
+        </button>
+        <button type="button" id="theme-toggle-btn" class="btn btn-sm btn-ghost" aria-label="Toggle dark mode">
+          Theme
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="app-main">
+    <!-- Toast region -->
+    <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+    <!-- Recovery banner if an unfinished exam exists -->
+    <section id="recovery-banner" class="card recovery-banner hidden" aria-label="Resume saved exam">
+      <div>
+        <strong>Unfinished exam found</strong>
+        <p class="muted" id="recovery-meta">Resume where you left off before closing or refreshing.</p>
+      </div>
+      <div class="inline-actions">
+        <button type="button" id="resume-exam-btn" class="btn btn-primary btn-sm">Resume Exam</button>
+        <button type="button" id="discard-recovery-btn" class="btn btn-ghost btn-sm">Discard</button>
+      </div>
+    </section>
+
+    <!-- VIEW 1: UPLOAD & EXTRACTION -->
+    <section id="view-upload" class="view active" aria-labelledby="upload-heading">
+      <div class="hero-card card">
+        <div class="hero-copy">
+          <h2 id="upload-heading">Convert up to 10 PDFs into a CBT Exam</h2>
+          <p class="muted">
+            Upload question-paper PDFs together. Embedded answers are extracted straight from each PDF.
+            For questions missing answers, enable Gemini + Google Search grounding to find verified answers accurately.
+          </p>
+          <div class="trust-row">
+            <span class="trust-pill">Magic-byte PDF scan</span>
+            <span class="trust-pill">XSS & script sanitized</span>
+            <span class="trust-pill">4-day consented auto-delete</span>
+            <span class="trust-pill">Crash-safe session save</span>
+          </div>
+        </div>
+        <div class="hero-cta">
+          <button type="button" id="load-demo-btn" class="btn btn-secondary">
+            Try Demo (3 Sample PDFs)
+          </button>
+          <p class="hint">No PDF handy? Load sample physics, CS & GK PDFs to test the full CBT flow.</p>
+        </div>
+      </div>
+
+      <!-- Consent Gate -->
+      <div class="card consent-card">
+        <label class="checkbox-row">
+          <input type="checkbox" id="consent-checkbox">
+          <span>
+            <strong>Data Retention Permission:</strong> I agree to store my parsed MCQ data locally (and in Firebase when connected)
+            for up to <strong>4 days</strong>, after which it will be <strong>automatically deleted</strong>.
+            I can delete all my data immediately at any time.
+          </span>
+        </label>
+        <div class="inline-actions">
+          <button type="button" id="delete-all-data-btn" class="btn btn-danger-outline btn-sm">
+            Delete All My Data Now
+          </button>
+        </div>
+      </div>
+
+      <!-- Drop Zone -->
+      <div id="drop-zone" class="drop-zone" tabindex="0" role="button" aria-label="Upload up to 10 PDF files">
+        <input type="file" id="pdf-file-input" accept="application/pdf,.pdf" multiple style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;">
+        <div class="drop-icon" aria-hidden="true">PDF</div>
+        <h3>Drag & drop up to 10 PDF files here</h3>
+        <p class="muted">Or click to browse from your computer • Max 15 MB per file • Strict <code>%PDF-</code> validation</p>
+        <label for="pdf-file-input" id="browse-btn" class="btn btn-primary">Select PDF Files</label>
+      </div>
+
+      <!-- Optional Gemini Answer Solver Settings -->
+      <details class="card accordion-card" id="solver-settings">
+        <summary>
+          <strong>Answer Lookup Settings</strong>
+          <span class="muted">— Only used when a PDF has NO embedded answers</span>
+        </summary>
+        <div class="accordion-body">
+          <div class="form-grid">
+            <div class="field">
+              <label for="gemini-api-key">Gemini API Key (optional, stored only in session memory)</label>
+              <input type="password" id="gemini-api-key" placeholder="AIza... (leave empty if using backend proxy)" autocomplete="off">
+              <small class="hint">
+                Calls <code>gemini-4-hydrogen</code> with <code>google_search</code> grounding and <code>store: false</code>.
+                For production, configure a secure server proxy endpoint below so keys stay off the client.
+              </small>
+            </div>
+            <div class="field">
+              <label for="proxy-endpoint">Secure Backend Proxy URL (optional)</label>
+              <input type="url" id="proxy-endpoint" placeholder="https://your-app.web.app/api/solve-mcqs" autocomplete="off">
+              <small class="hint">Recommended for hosted Firebase/Cloudflare deployments. See <code>functions/index.js</code>.</small>
+            </div>
+          </div>
+          <div class="inline-actions" style="margin-top: 0.75rem;">
+            <label class="checkbox-row">
+              <input type="checkbox" id="enable-web-grounding" checked>
+              <span>Enable Google Search grounding when solving unanswered MCQs</span>
+            </label>
+          </div>
+        </div>
+      </details>
+
+      <!-- Uploaded PDFs List -->
+      <div id="uploaded-section" class="hidden">
+        <div class="section-header">
+          <div>
+            <h3>Uploaded PDF Sets (<span id="pdf-count">0</span>/10)</h3>
+            <p class="muted" id="total-questions-summary">0 MCQs extracted</p>
+          </div>
+          <div class="inline-actions">
+            <button type="button" id="solve-missing-btn" class="btn btn-secondary hidden">
+              Find Missing Answers (Gemini + Search)
+            </button>
+            <button type="button" id="clear-pdfs-btn" class="btn btn-ghost btn-sm">Clear All</button>
+            <button type="button" id="proceed-config-btn" class="btn btn-primary" disabled>
+              Configure Test →
+            </button>
+          </div>
+        </div>
+
+        <div id="upload-progress-bar" class="progress-wrap hidden" aria-live="polite">
+          <div class="progress-track">
+            <div id="upload-progress-fill" class="progress-fill" style="width: 0%;"></div>
+          </div>
+          <p id="upload-progress-label" class="hint">Scanning and extracting PDFs...</p>
+        </div>
+
+        <div id="pdf-list" class="pdf-grid"></div>
+      </div>
+
+      <!-- Manual / Paste fallback -->
+      <details class="card accordion-card">
+        <summary>
+          <strong>Fallback: Paste MCQ Text Directly</strong>
+          <span class="muted">— Useful for scanned notes or copied text</span>
+        </summary>
+        <div class="accordion-body">
+          <div class="field">
+            <label for="paste-title">Set Name</label>
+            <input type="text" id="paste-title" placeholder="e.g., Practice Set 1" maxlength="100">
+          </div>
+          <div class="field" style="margin-top: 0.75rem;">
+            <label for="paste-text">Questions Text</label>
+            <textarea id="paste-text" rows="6" placeholder="1. Which planet is known as the Red Planet?&#10;A) Earth&#10;B) Mars&#10;C) Jupiter&#10;D) Venus&#10;Answer: B"></textarea>
+          </div>
+          <div class="inline-actions" style="margin-top: 0.75rem;">
+            <button type="button" id="parse-paste-btn" class="btn btn-secondary btn-sm">Add as PDF Set</button>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- VIEW 2: TEST CONFIGURATION -->
+    <section id="view-config" class="view" aria-labelledby="config-heading">
+      <div class="card config-card">
+        <div class="section-header">
+          <div>
+            <h2 id="config-heading">Configure Your CBT Exam</h2>
+            <p class="muted" id="config-subtitle">Customize PDF selection, shuffle, timer, and feedback mode.</p>
+          </div>
+          <button type="button" id="back-to-upload-btn" class="btn btn-ghost btn-sm">← Back to Uploads</button>
+        </div>
+
+        <div class="config-grid">
+          <!-- Scope Selection -->
+          <div class="config-block" id="scope-block">
+            <h3>1. Choose PDF Scope</h3>
+            <p class="hint" id="scope-hint">Select which PDFs to include in this exam.</p>
+
+            <div id="multi-pdf-modes" class="radio-card-group">
+              <label class="radio-card">
+                <input type="radio" name="pdfScopeMode" value="all" checked>
+                <div>
+                  <strong>All PDFs Combined</strong>
+                  <span class="muted">One complete exam containing questions from every uploaded PDF.</span>
+                </div>
+              </label>
+              <label class="radio-card">
+                <input type="radio" name="pdfScopeMode" value="single">
+                <div>
+                  <strong>Single PDF Wise</strong>
+                  <span class="muted">Take a focused test from one specific PDF (PDF 1, PDF 2, ...).</span>
+                </div>
+              </label>
+              <label class="radio-card">
+                <input type="radio" name="pdfScopeMode" value="selected">
+                <div>
+                  <strong>Selected PDFs Wise</strong>
+                  <span class="muted">Pick any custom combination of your uploaded PDFs.</span>
+                </div>
+              </label>
+            </div>
+
+            <div id="single-pdf-only-msg" class="info-box hidden">
+              <strong>1 PDF uploaded:</strong> All questions from this PDF will be included in the exam. You can shuffle question order below.
+            </div>
+
+            <div id="pdf-selector-list" class="selector-list hidden"></div>
+          </div>
+
+          <!-- Rules & Timing -->
+          <div class="config-block">
+            <h3>2. Question Order & Time Limit</h3>
+            <label class="switch-row">
+              <span>
+                <strong>Shuffle Questions</strong>
+                <small class="hint">Randomize question order for each attempt</small>
+              </span>
+              <input type="checkbox" id="shuffle-questions-toggle" checked>
+            </label>
+
+            <label class="switch-row">
+              <span>
+                <strong>Shuffle Answer Options (A–D)</strong>
+                <small class="hint">Prevent memorizing option positions</small>
+              </span>
+              <input type="checkbox" id="shuffle-options-toggle">
+            </label>
+
+            <div class="field" style="margin-top: 1rem;">
+              <label for="time-limit-input">Exam Time Limit (minutes, 0 = Unlimited)</label>
+              <div class="timer-presets">
+                <button type="button" class="chip-btn" data-minutes="0">No Limit</button>
+                <button type="button" class="chip-btn" data-minutes="15">15m</button>
+                <button type="button" class="chip-btn active" data-minutes="30">30m</button>
+                <button type="button" class="chip-btn" data-minutes="60">60m</button>
+                <button type="button" class="chip-btn" data-minutes="90">90m</button>
+              </div>
+              <input type="number" id="time-limit-input" min="0" max="240" value="30">
+            </div>
+
+            <div class="field" style="margin-top: 1rem;">
+              <label for="negative-marking-select">Marking Scheme</label>
+              <select id="negative-marking-select">
+                <option value="0">+1 Correct, 0 Wrong (Standard)</option>
+                <option value="0.25">+1 Correct, -0.25 Wrong</option>
+                <option value="0.33">+1 Correct, -0.33 Wrong</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Feedback Mode -->
+          <div class="config-block">
+            <h3>3. Answer Feedback Mode</h3>
+            <div class="radio-card-group">
+              <label class="radio-card">
+                <input type="radio" name="feedbackMode" value="end" checked>
+                <div>
+                  <strong>Show at the End (Real Exam Mode)</strong>
+                  <span class="muted">See your score, correct/incorrect answers, and explanations after submitting.</span>
+                </div>
+              </label>
+              <label class="radio-card">
+                <input type="radio" name="feedbackMode" value="instant">
+                <div>
+                  <strong>Instant Check (Practice Mode)</strong>
+                  <span class="muted">Immediately reveal correct/incorrect as soon as you click an option.</span>
+                </div>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="config-footer">
+          <div id="config-summary" class="config-summary">
+            Ready to start: <strong>0</strong> questions selected
+          </div>
+          <button type="button" id="start-exam-btn" class="btn btn-primary btn-lg" disabled>
+            Start CBT Exam
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 3: CBT EXAM INTERFACE -->
+    <section id="view-exam" class="view" aria-label="CBT Exam Workspace">
+      <div class="exam-topbar card">
+        <div class="exam-meta">
+          <strong id="exam-title">CBT Exam</strong>
+          <span class="muted" id="exam-progress-text">Question 1 of 10</span>
+        </div>
+        <div class="exam-controls">
+          <div id="exam-timer" class="timer-display" aria-live="polite">
+            <span class="timer-label">Time Left</span>
+            <strong id="timer-value">30:00</strong>
+          </div>
+          <button type="button" id="toggle-palette-btn" class="btn btn-ghost btn-sm mobile-only">Palette</button>
+          <button type="button" id="submit-exam-btn" class="btn btn-danger btn-sm">Submit Test</button>
+        </div>
+      </div>
+
+      <div class="exam-progress-track">
+        <div id="exam-progress-fill" class="progress-fill" style="width: 0%;"></div>
+      </div>
+
+      <div class="exam-layout">
+        <!-- Main Question Panel -->
+        <article class="card question-panel">
+          <div class="question-header">
+            <div class="question-badges">
+              <span class="status-chip chip-primary" id="question-number-badge">Q1</span>
+              <span class="status-chip chip-neutral" id="question-source-pdf">PDF 1</span>
+              <span class="status-chip chip-safe" id="question-answer-origin">Answer: PDF</span>
+            </div>
+            <button type="button" id="mark-review-btn" class="btn btn-ghost btn-sm">
+              Mark for Review
+            </button>
+          </div>
+
+          <h2 id="question-text" class="question-text">Loading question...</h2>
+
+          <div id="options-list" class="options-list" role="radiogroup" aria-label="Answer options"></div>
+
+          <div id="instant-feedback-box" class="feedback-box hidden" aria-live="polite">
+            <strong id="instant-feedback-title"></strong>
+            <p id="instant-feedback-detail"></p>
+            <a id="instant-feedback-source" class="source-link hidden" target="_blank" rel="noopener noreferrer">View Search Source</a>
+          </div>
+
+          <div class="question-footer">
+            <div class="inline-actions">
+              <button type="button" id="prev-q-btn" class="btn btn-secondary">← Previous</button>
+              <button type="button" id="clear-response-btn" class="btn btn-ghost btn-sm">Clear Response</button>
+            </div>
+            <button type="button" id="next-q-btn" class="btn btn-primary">Next →</button>
+          </div>
+          <p class="hint keyboard-hint">Shortcuts: <code>1–4</code> or <code>A–D</code> to answer • <code>← / →</code> navigate • <code>M</code> mark for review</p>
+        </article>
+
+        <!-- Question Palette Sidebar -->
+        <aside id="palette-sidebar" class="card palette-sidebar" aria-label="Question Palette">
+          <h3>Question Palette</h3>
+          <div class="palette-legend">
+            <span><i class="dot dot-answered"></i> Answered (<b id="stat-answered">0</b>)</span>
+            <span><i class="dot dot-review"></i> Marked (<b id="stat-review">0</b>)</span>
+            <span><i class="dot dot-unanswered"></i> Remaining (<b id="stat-remaining">0</b>)</span>
+          </div>
+          <div id="palette-grid" class="palette-grid"></div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- VIEW 4: RESULTS & REVIEW -->
+    <section id="view-results" class="view" aria-labelledby="results-heading">
+      <div class="card results-hero">
+        <div class="score-circle" id="score-circle">
+          <span id="score-percent">0%</span>
+          <small>Accuracy</small>
+        </div>
+        <div class="results-summary">
+          <h2 id="results-heading">Exam Completed!</h2>
+          <p class="muted" id="results-subtitle">Here is your complete score breakdown and answer review.</p>
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <span class="kpi-label">Score</span>
+              <strong id="res-score">0 / 0</strong>
+            </div>
+            <div class="kpi-card kpi-correct">
+              <span class="kpi-label">Correct</span>
+              <strong id="res-correct">0</strong>
+            </div>
+            <div class="kpi-card kpi-wrong">
+              <span class="kpi-label">Wrong</span>
+              <strong id="res-wrong">0</strong>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Unattempted</span>
+              <strong id="res-unattempted">0</strong>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Time Taken</span>
+              <strong id="res-time">0m 0s</strong>
+            </div>
+          </div>
+          <div class="inline-actions" style="margin-top: 1rem;">
+            <button type="button" id="retake-exam-btn" class="btn btn-primary">Retake / New Config</button>
+            <button type="button" id="export-results-btn" class="btn btn-secondary">Export Report (JSON)</button>
+            <button type="button" id="new-upload-btn" class="btn btn-ghost">Upload More PDFs</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Per-PDF Breakdown -->
+      <div id="pdf-breakdown-card" class="card hidden">
+        <h3>Performance by PDF</h3>
+        <div id="pdf-breakdown-list" class="breakdown-list"></div>
+      </div>
+
+      <!-- Detailed Review -->
+      <div class="card">
+        <div class="section-header">
+          <h3>Question-by-Question Review</h3>
+          <div class="filter-tabs" role="tablist" aria-label="Filter review questions">
+            <button type="button" class="filter-tab active" data-filter="all">All</button>
+            <button type="button" class="filter-tab" data-filter="correct">Correct</button>
+            <button type="button" class="filter-tab" data-filter="wrong">Wrong</button>
+            <button type="button" class="filter-tab" data-filter="unattempted">Unattempted</button>
+          </div>
+        </div>
+        <div id="review-list" class="review-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Submit Confirmation Dialog -->
+  <dialog id="submit-dialog" class="modal-dialog">
+    <form method="dialog" class="modal-card">
+      <h3>Submit CBT Exam?</h3>
+      <p id="submit-dialog-summary" class="muted">Are you sure you want to finish and grade your exam?</p>
+      <div class="modal-actions">
+        <button value="cancel" class="btn btn-ghost">Continue Exam</button>
+        <button value="confirm" class="btn btn-danger">Submit & Grade</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Security & Privacy Modal -->
+  <dialog id="security-dialog" class="modal-dialog">
+    <div class="modal-card">
+      <h3>Security, Malware Protection & 4-Day Retention</h3>
+      <ul class="security-list">
+        <li><strong>Magic-Byte PDF Verification:</strong> Every file is verified to begin with <code>%PDF-</code>, preventing disguised executables.</li>
+        <li><strong>Active Content Scanning:</strong> Raw PDF bytes are scanned for risky constructs (<code>/JavaScript</code>, <code>/JS</code>, <code>/Launch</code>, <code>/OpenAction</code>, <code>/EmbeddedFile</code>).</li>
+        <li><strong>XSS & Injection Defense:</strong> Extracted text is rendered strictly via safe DOM text nodes and guarded by a Content Security Policy.</li>
+        <li><strong>4-Day Consented Auto-Deletion:</strong> Stored data expires automatically 4 days after upload (with your permission). Expired records are purged on load and via the included Firebase Cloud Function.</li>
+        <li><strong>Strong Firebase Security Rules:</strong> Owner-only Firestore & Storage rules enforce strict schemas, field allowlists, size limits, and expiry checks.</li>
+        <li><strong>Crash Protection:</strong> Global error handlers and automatic session snapshots prevent data loss if the browser hiccups or refreshes.</li>
+      </ul>
+      <div class="modal-actions">
+        <button type="button" id="close-security-dialog-btn" class="btn btn-primary">Got It</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script defer src="./js/bundle.js"></script>
+</body>
+</html>
